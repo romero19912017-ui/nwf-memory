@@ -60,8 +60,10 @@ class GraphStore:
 
     @staticmethod
     def _tmp(path):
-        # Уникальное имя временного файла: параллельные _save() не коллидуют на os.replace.
-        return f"{path}.tmp.{os.getpid()}.{uuid.uuid4().hex[:8]}"
+        # Уникальный временный файл; суффикс ставим ПЕРЕД расширением, чтобы
+        # np.savez(_compressed) не дописывал ещё один ".npz".
+        base, ext = os.path.splitext(path)
+        return f"{base}.tmp.{os.getpid()}.{uuid.uuid4().hex[:8]}{ext}"
 
     def _save(self):
         with self._lock:
