@@ -42,6 +42,7 @@ class RecallReq(BaseModel):
     query: str
     k: int = 5
     namespace: Optional[str] = None
+    topic: Optional[str] = None
     modality: str = "text"
     with_vectors: bool = False
     fused: bool = False
@@ -280,7 +281,7 @@ def forget(req: ForgetReq):
 @app.post("/recall")
 def recall(req: RecallReq):
     _require_ready()
-    return STATE["store"].recall(req.query, k=req.k, namespace=req.namespace, modality=req.modality, with_vectors=req.with_vectors, fused=req.fused, alpha=req.alpha)
+    return STATE["store"].recall(req.query, k=req.k, namespace=req.namespace, topic=req.topic, modality=req.modality, with_vectors=req.with_vectors, fused=req.fused, alpha=req.alpha)
 
 
 @app.post("/hybrid_recall")

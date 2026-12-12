@@ -121,11 +121,16 @@ class MemoryStore:
     def remember(self, text, namespace="default", modality="text", tags=None, metadata=None):
         md = self._md(metadata)
         norm = self._norm(text)
+        ext_id = md.get("id")  # внешний id (arXiv/DOI) для дедупа
         with self._lock:
             hit = None
             for i in self.ids:
                 m = self.meta.get(i)
-                if m and m.get("namespace") == namespace and self._norm(m.get("text", "")) == norm:
+                if not m or m.get("namespace") != namespace:
+                    continue
+                same_text = self._norm(m.get("text", "")) == norm
+                same_id = bool(ext_id) and (m.get("metadata") or {}).get("id") == ext_id
+                if same_text or same_id:
                     emd = m.get("metadata") or {}
                     emd["confidence"] = min(1.0, float(emd.get("confidence") or 0.5) + 0.1)
                     emd["ts"] = time.time()
@@ -157,27 +162,55 @@ class MemoryStore:
                 "bytes": int(z.shape[0] * 4 * 2)}
 
     def bulk_remember(self, items, modality="text"):
-        """items: list of {text, namespace, modality?, tags?, metadata?}. One encode pass + one save."""
+        """items: list of {text, namespace, modality?, tags?, metadata?}. One encode pass + one save.
+        Дедуп: по нормализованному тексту и по metadata.id (arXiv/DOI) в рамках одного namespace."""
         items = [it for it in items if it.get("text")]
         if not items:
             return {"added": 0}
-        texts = [it["text"] for it in items]
+        with self._lock:
+            existing = {}
+            for m in self.meta.values():
+                ns = m.get("namespace")
+                existing.setdefault(ns, {"text": set(), "ids": set()})
+                existing[ns]["text"].add(self._norm(m.get("text", "")))
+                ext = (m.get("metadata") or {}).get("id")
+                if ext:
+                    existing[ns]["ids"].add(ext)
+            fresh = []
+            boosted = 0
+            for it in items:
+                ns = it.get("namespace", "default")
+                e = existing.setdefault(ns, {"text": set(), "ids": set()})
+                norm = self._norm(it["text"])
+                ext = self._md(it.get("metadata", {})).get("id")
+                if norm in e["text"] or (ext and ext in e["ids"]):
+                    boosted += 1
+                    continue
+                it = dict(it)
+                it["metadata"] = self._md(it.get("metadata", {}))
+                fresh.append(it)
+                e["text"].add(norm)
+                if ext:
+                    e["ids"].add(ext)
+        if not fresh:
+            return {"added": 0, "boosted": boosted}
+        texts = [it["text"] for it in fresh]
         E = self.registry.encode(texts, modality=modality, kind="passage")
         z, sigma = self._to_charge_vecs(E)
         with self._lock:
-            for i, it in enumerate(items):
+            for i, it in enumerate(fresh):
                 rid = uuid.uuid4().hex
                 self.meta[rid] = {
                     "id": rid, "text": it["text"], "namespace": it.get("namespace", "default"),
                     "modality": it.get("modality", "text"), "tags": it.get("tags", []),
-                    "metadata": self._md(it.get("metadata", {})), "created": time.time(),
+                    "metadata": it.get("metadata", {}), "created": time.time(),
                     "z": z[i].astype(np.float32), "sigma": sigma[i].astype(np.float32),
                 }
                 self.ids.append(rid)
             self._rebuild_field()
             self._sparse_dirty = True
         self.save()
-        return {"added": len(items)}
+        return {"added": len(fresh), "boosted": boosted}
 
     def forget(self, namespace):
         with self._lock:
@@ -300,7 +333,7 @@ class MemoryStore:
             self.save()
         return {"promoted": promoted, "deleted": deleted, "merged": merged}
 
-    def recall(self, query, k=5, namespace=None, modality="text", sigma_mode=None, with_vectors=False, fused=False, alpha=0.3):
+    def recall(self, query, k=5, namespace=None, modality="text", sigma_mode=None, with_vectors=False, fused=False, alpha=0.3, topic=None):
         if not self.ids:
             return {"query": query, "k": k, "results": []}
         mode = sigma_mode or config.RECALL_SIGMA
@@ -341,6 +374,8 @@ class MemoryStore:
             if namespace and m["namespace"] != namespace:
                 continue
             md = m.get("metadata") or {}
+            if topic and md.get("topic") != topic:
+                continue
             ttl = md.get("ttl") or 0
             if ttl and (md.get("ts", 0) + ttl) < time.time():
                 continue
