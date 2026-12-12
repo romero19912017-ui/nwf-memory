@@ -1,0 +1,14 @@
+services:
+  nwf-memory:
+    build: .
+    ports:
+      - "8001:8001"
+    environment:
+      NWF_DEVICE: cpu
+      NWF_DATA_DIR: /data
+      NWF_MODEL_DIR: /models
+      NWF_Z_DIM: "128"
+    volumes:
+      - ./data:/data        # зарядное поле (NWF Store)
+      - ./models:/models    # nwf_head.pt + encoder cache
+    restart: unless-stopped
