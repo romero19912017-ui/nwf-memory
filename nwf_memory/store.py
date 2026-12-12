@@ -37,6 +37,11 @@ class MemoryStore:
     def _meta_path(self):
         return os.path.join(self.data_dir, "meta.json")
 
+    @staticmethod
+    def _tmp(path):
+        # Уникальное имя временного файла: параллельные save() не коллидуют на os.replace.
+        return f"{path}.tmp.{os.getpid()}.{uuid.uuid4().hex[:8]}"
+
     def save(self):
         with self._lock:
             if self.ids:
@@ -45,14 +50,22 @@ class MemoryStore:
             else:
                 Z = np.zeros((0, config.Z_DIM), np.float32)
                 S = np.zeros((0, config.Z_DIM), np.float32)
-            tmp_npz = self._npz() + ".tmp.npz"
-            np.savez_compressed(tmp_npz, z=Z, sigma=S, ids=np.array(self.ids, dtype=object))
-            os.replace(tmp_npz, self._npz())
+            tmp_npz = self._tmp(self._npz())
+            try:
+                np.savez_compressed(tmp_npz, z=Z, sigma=S, ids=np.array(self.ids, dtype=object))
+                os.replace(tmp_npz, self._npz())
+            finally:
+                if os.path.exists(tmp_npz):
+                    os.remove(tmp_npz)
             meta = {i: {k: v for k, v in m.items() if k not in ("z", "sigma")} for i, m in self.meta.items()}
-            tmp_meta = self._meta_path() + ".tmp"
-            with open(tmp_meta, "w", encoding="utf-8") as f:
-                json.dump(meta, f, ensure_ascii=False)
-            os.replace(tmp_meta, self._meta_path())
+            tmp_meta = self._tmp(self._meta_path())
+            try:
+                with open(tmp_meta, "w", encoding="utf-8") as f:
+                    json.dump(meta, f, ensure_ascii=False)
+                os.replace(tmp_meta, self._meta_path())
+            finally:
+                if os.path.exists(tmp_meta):
+                    os.remove(tmp_meta)
 
     def _rebuild_field(self):
         self.field = nwf.Field()
@@ -353,7 +366,8 @@ class MemoryStore:
         if not self._sparse_dirty and self._sparse is not None:
             return
         from sklearn.feature_extraction.text import TfidfVectorizer
-        texts = [self.meta[i]["text"] for i in self.ids]
+        with self._lock:
+            texts = [self.meta[i]["text"] for i in self.ids]
         if not texts:
             self._vectorizer = None
             self._sparse = None

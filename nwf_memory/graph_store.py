@@ -13,6 +13,7 @@ import json
 import os
 import threading
 import time
+import uuid
 
 import numpy as np
 
@@ -57,28 +58,50 @@ class GraphStore:
         except Exception:
             self.built = 0.0
 
+    @staticmethod
+    def _tmp(path):
+        # Уникальное имя временного файла: параллельные _save() не коллидуют на os.replace.
+        return f"{path}.tmp.{os.getpid()}.{uuid.uuid4().hex[:8]}"
+
     def _save(self):
         with self._lock:
             edges = [(a, b, s) for a, nbrs in self.adj.items() for b, s in nbrs.items()]
         os.makedirs(self.data_dir, exist_ok=True)
-        np.savez_compressed(
-            self._npz(),
-            src=np.array([a for a, _b, _s in edges], dtype=object),
-            dst=np.array([b for _a, b, _s in edges], dtype=object),
-            score=np.array([s for _a, _b, s in edges], dtype=np.float32),
-        )
+        tmp_npz = self._tmp(self._npz())
+        try:
+            np.savez_compressed(
+                tmp_npz,
+                src=np.array([a for a, _b, _s in edges], dtype=object),
+                dst=np.array([b for _a, b, _s in edges], dtype=object),
+                score=np.array([s for _a, _b, s in edges], dtype=np.float32),
+            )
+            os.replace(tmp_npz, self._npz())
+        finally:
+            if os.path.exists(tmp_npz):
+                os.remove(tmp_npz)
         meta = {"built": self.built, "edges": len(edges), "nodes": len(self.adj),
                 "threshold": self.threshold, "top_m": self.top_m}
-        tmp = self._meta_path() + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as fh:
-            json.dump(meta, fh, ensure_ascii=False)
-        os.replace(tmp, self._meta_path())
+        tmp_meta = self._tmp(self._meta_path())
+        try:
+            with open(tmp_meta, "w", encoding="utf-8") as fh:
+                json.dump(meta, fh, ensure_ascii=False)
+            os.replace(tmp_meta, self._meta_path())
+        finally:
+            if os.path.exists(tmp_meta):
+                os.remove(tmp_meta)
 
     # ---- helpers ----
+    @staticmethod
+    def _meta_snapshot(store):
+        """Согласованная копия store.meta под lock стора: защита от «dict changed size»."""
+        with store._lock:
+            return dict(store.meta)
+
     def _group(self, store, namespaces):
         """namespace -> [(id, z, created)], не больше max_nodes самых новых."""
+        meta = self._meta_snapshot(store)
         groups = {}
-        for rid, m in list(store.meta.items()):
+        for rid, m in meta.items():
             ns = m.get("namespace")
             if ns not in namespaces:
                 continue
@@ -129,7 +152,8 @@ class GraphStore:
                 self._put(other, rid, score, adj)
 
     def _store_namespaces(self, store):
-        return {m.get("namespace") for m in store.meta.values()}
+        meta = self._meta_snapshot(store)
+        return {m.get("namespace") for m in meta.values()}
 
     # ---- public ----
     def rebuild(self, store, namespace=None):
@@ -153,10 +177,11 @@ class GraphStore:
 
     def update(self, store, ids=None, namespace=None):
         """Инкрементально связать новые/изменённые записи с соседями по namespace."""
-        new_ids = [i for i in (ids or []) if i in store.meta and store.meta[i].get("z") is not None]
+        meta = self._meta_snapshot(store)
+        new_ids = [i for i in (ids or []) if i in meta and meta[i].get("z") is not None]
         if not new_ids:
             return {"mode": "incremental", "added": 0, "edges": self.edge_count()}
-        namespaces = {store.meta[i].get("namespace") for i in new_ids}
+        namespaces = {meta[i].get("namespace") for i in new_ids}
         if namespace:
             namespaces = {namespace}
         for ns, items in self._group(store, namespaces).items():
@@ -180,17 +205,18 @@ class GraphStore:
     def related(self, store, ids, k=3):
         seen = set(ids or [])
         best = {}
+        meta = self._meta_snapshot(store)
         with self._lock:
             for rid in seen:
                 for other, score in (self.adj.get(rid) or {}).items():
                     if other in seen or score < self.threshold:
                         continue
-                    if other not in store.meta:
+                    if other not in meta:
                         continue
                     best[other] = max(best.get(other, 0.0), float(score))
         out = []
         for rid, score in sorted(best.items(), key=lambda kv: -kv[1]):
-            m = store.meta.get(rid) or {}
+            m = meta.get(rid) or {}
             text = (m.get("text") or "").strip()
             if not text:
                 continue
